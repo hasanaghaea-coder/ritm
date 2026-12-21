@@ -2,7 +2,7 @@
 <html lang="ru">
 <link rel="manifest" href="./manifest.webmanifest"><link rel="apple-touch-icon" href="./icon-192.png"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#08785e">
-<title>Ритм · Планировщик</title>
+<title>Ритм 4.4 · Планировщик</title>
 <style>
 *{box-sizing:border-box}body{--green:#08785e;--ink:#192827;--sub:#657470;--line:#e2e8e6;margin:0;background:#f6f8f7;color:var(--ink);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;-webkit-font-smoothing:antialiased}
 button,input,select,textarea{color:inherit;font:inherit}button,select{cursor:pointer}button{background:none;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:9px;font-size:14px;font-weight:500;transition:background .16s,color .16s,box-shadow .16s}button:hover{color:var(--green)}button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible{outline:3px solid #32b59475;outline-offset:2px}
@@ -125,14 +125,13 @@ const weekdays=[0,1,2,3,4],weekends=[5,6],allDays=[...weekdays,...weekends]
 let today=now().slice(0,10),selected=today,section='plan',filter='',compact=false,storageOK=true,timer,lastData
 let key='ritm-v3-guest'
 function seed(){return {v:1,projects:[{name:'Личное',c:4}],tasks:[],checks:{},start:today,goals:[],habits:[]}}
-function load(){try{const data=localStorage.getItem(key);if(data){const parsed=JSON.parse(data);if(validate(parsed))return parsed;throw Error("Некорректные сохранённые данные")}const init=seed();localStorage.setItem(key,JSON.stringify(init));return init}catch{storageOK=false;return seed()}}
 let period=7,dirty=false,busy=false,revision=-1,token='',syncState='Локально',lead=-1,installEvent=null
 const sent=new Set()
 try{lead=Number(localStorage.getItem('lead')??-1)}catch{}
 let db;
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installEvent=e})
 
-setInterval(()=>{if(!modal.open&&token&&!conflict)sync();alarms()},15000)
+setInterval(()=>{if(!modal.open&&token&&!conflict&&!cacheBlocked)sync();else if(!modal.open&&authBlocked&&!cacheBlocked&&!authBusy){try{if(readAuth()?.refresh&&cloudAllowed())restoreSession()}catch{}}if(!authBlocked&&!cacheBlocked)alarms()},15000)
 const project=t=>db.projects.find(p=>p.name===t.project)||db.projects[0]
 const daysFor=t=>({daily:allDays,work:weekdays,weekend:weekends,weekly:[weekDay(t.date)],custom:t.days})[t.repeat]||[]
 const repeated=t=>t.repeat!=='none'
@@ -149,7 +148,13 @@ function carry(){
 const out=db.tasks.filter(t=>match(t)&&!repeated(t)&&!t.done&&t.date<today).map(t=>occurrence(t,t.date))
 for(let d=add(today,-1);d>=db.start&&d>=add(today,-7);d=add(d,-1))out.push(...at(d).filter(t=>repeated(t)&&!t.done&&project(t).c!==3))
 return out.sort(sortRank)}
-function save(change,msg){ritualUndo=null;const prev=JSON.stringify(db);change();enhance(db);dirty=true;try{persist();storageOK=true}catch{storageOK=false}if(token&&!conflict)sync();render();if(msg){lastData=prev;notice(msg,true)}}
+function save(change,msg){
+ if(authBlocked||cacheBlocked||authBusy&&!session||session&&!cacheExists){notice('Изменения заблокированы до проверки данных.');return}
+ const previous=cloneJSON(db);ritualUndo=null;
+ try{checkDisk();change();enhance(db);const next=db;db=previous;writePlan(next,revision,true)}
+ catch(e){db=previous;storageOK=false;render();notice('Изменение не сохранено. Предыдущий план сохранён.');return}
+ render();if(msg){lastData=JSON.stringify(previous);notice(msg,true)}if(token&&!conflict)sync()
+}
 function notice(msg,undo=false){clearTimeout(timer);toast.innerHTML=esc(msg)+(undo?'<button data-act="undo">Отменить</button>':'');toast.hidden=false;timer=setTimeout(()=>toast.hidden=true,4600)}
 const btn=(act,html,cls='',title='')=>'<button type="button" data-act="'+act+'" class="'+cls+'" '+(title?'title="'+esc(title)+'" aria-label="'+esc(title)+'"':'')+'>'+html+'</button>'
 const ico=(act,i,title,cls='square')=>btn(act,icon(i),cls,title)
@@ -208,8 +213,9 @@ return `<section class="card ritual"><div class="between"><div><small>ЕЖЕДН
 function ritualEdit(which){const r=db.ritual?.[today]||{};popup(which==='morning'?'Главное на сегодня':'Итог дня',`<form id="ritualForm"><label>${which==='morning'?'Какое дело сегодня самое важное?':'Что получилось сегодня?'}</label><input id="ritualText" maxlength="160" required value="${esc((which==='morning'?r.focus:r.note)||'')}"><button class="btn primary" type="submit">Сохранить</button>${r[which]||r[which==='morning'?'focus':'note']?btn('ritualDelete:'+which,'Удалить запись','btn ritual-delete'):''}</form>`);$('#ritualForm').onsubmit=e=>{e.preventDefault();const value=$('#ritualText').value.trim();if(!value)return;modal.close();save(()=>{db.ritual??={};const entry=db.ritual[today]??={};entry[which]=true;entry[which==='morning'?'focus':'note']=value},'Запись сохранена')}}
 // Commit only after local storage accepts the new plan; never restore a whole-plan snapshot for ritual undo.
 function ritualCommit(next){
- try{localStorage.setItem(key+'-dirty','1');localStorage.setItem(key,JSON.stringify(next))}catch{storageOK=false;notice('Не удалось сохранить изменение. Запись не изменена.');return false}
- db=next;dirty=true;storageOK=true;lastData=null;return true
+ if(authBlocked||cacheBlocked||authBusy&&!session||session&&!cacheExists)return false;
+ try{writePlan(next,revision,true)}catch{storageOK=false;notice('Не удалось сохранить изменение. Запись не изменена.');return false}
+ lastData=null;return true
 }
 function ritualDelete(which){
  if(!['morning','evening'].includes(which))return;
@@ -232,6 +238,7 @@ function undoRitual(){
  if(!ritualCommit(next))return;ritualUndo=null;render();notice('Запись восстановлена');if(token&&!conflict)sync();
 }
 function render(){
+if(authBlocked||cacheBlocked){lockedView();return}
 enhance(db)
 const overdue=carry(),deadlines=db.tasks.filter(t=>match(t)&&t.due).sort((a,b)=>Number(a.done)-Number(b.done)||dueAt(a).localeCompare(dueAt(b)))
 $('#nav').innerHTML=navItems.map(([k,i,n])=>btn(k,icon(i)+(k==='plan'?'План':n)+(k==='transfer'&&overdue.length?'<span class="bubble">'+overdue.length+'</span>':''),k===section?'active':'')).join('')
@@ -373,14 +380,14 @@ const dateOK=s=>typeof s==='string'&&/^\d{4}-\d\d-\d\d$/.test(s)&&add(s,0)===s
 const timeOK=s=>s===''||typeof s==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(s)
 return extOK(data)&&(!data.ritual||(typeof data.ritual==='object'&&!Array.isArray(data.ritual)&&Object.entries(data.ritual).every(([d,r])=>dateOK(d)&&r&&typeof r==='object'&&[r.focus,r.note].every(v=>v===undefined||typeof v==='string'&&v.length<=160))))&&data.v===1&&dateOK(data.start)&&data.checks&&typeof data.checks==='object'&&Array.isArray(data.projects)&&data.projects.length&&data.projects.every(p=>typeof p.name==='string'&&Number.isInteger(p.c)&&!!colors[p.c])&&Array.isArray(data.tasks)&&data.tasks.every(t=>typeof t.id==='string'&&/^[a-z0-9-]+$/.test(t.id)&&typeof t.title==='string'&&typeof t.notes==='string'&&data.projects.some(p=>p.name===t.project)&&dateOK(t.date)&&(!t.until||dateOK(t.until))&&timeOK(t.time)&&timeOK(t.end)&&typeof t.due==='string'&&(!t.due||dateOK(t.due.slice(0,10))&&(t.due.length===10||t.due[10]==='T'&&timeOK(t.due.slice(11))))&&Array.isArray(t.skip)&&t.skip.every(dateOK)&&Array.isArray(t.days)&&t.days.every(x=>allDays.includes(x))&&Object.hasOwn(freq,t.repeat)&&[1,2,3].includes(t.priority)&&(!t.url||typeof t.url==='string'&&t.url.startsWith('https://classroom.google.com/')))}
 $('#upload').onchange=async e=>{
-const file=e.target.files[0];if(!file)return;if(file.size>2000000){notice("Файл слишком большой (максимум 2 МБ)");return}
+const owner=key,file=e.target.files[0];if(!file||authBlocked||cacheBlocked)return;if(file.size>2000000){notice("Файл слишком большой (максимум 2 МБ)");return}
 e.target.value=''
-try{const data=JSON.parse(await file.text());if(!validate(data))throw Error();ask('Заменить текущий план?','В копии задач и серий: '+data.tasks.length+'. Изменения в этом браузере будут заменены.','Загрузить',()=>{filter='';selected=today;section='plan';try{localStorage.setItem(key+'-before-import',JSON.stringify(db))}catch{notice('Не удалось сохранить резервную копию. Импорт отменён.');return}save(()=>db=data,'Копия загружена')})}catch{modal.close();notice('Не удалось прочитать копию плана.')}}
-window.addEventListener('storage',e=>{if(e.key===key&&e.newValue){modal.close();toast.hidden=true;db=enhance(load());dirty=true;render();notice('План обновлён в другой вкладке')}})
+try{const data=JSON.parse(await file.text());if(!validate(data))throw Error();ask('Заменить текущий план?','В копии задач и серий: '+data.tasks.length+'. Изменения в этом браузере будут заменены.','Загрузить',()=>{if(key!==owner||authBlocked||cacheBlocked)return;filter='';selected=today;section='plan';try{checkDisk();localStorage.setItem(key+'-before-import',JSON.stringify(db))}catch{notice('Не удалось сохранить резервную копию. Импорт отменён.');return}save(()=>db=data,'Копия загружена')})}catch{modal.close();notice('Не удалось прочитать копию плана.')}}
+window.addEventListener('storage',storageChanged)
 modal.onclick=e=>{if(e.target===modal){const r=modal.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)modal.close()}}
 document.addEventListener('click',e=>{
 const b=e.target.closest('[data-act]');if(!b)return
-const a=b.dataset.act,node=b.closest('[data-id]')
+const a=b.dataset.act,node=b.closest('[data-id]');if((authBlocked||cacheBlocked)&&!['profile','sync','logout','close'].includes(a))return
 if(node)current=occurrence(db.tasks.find(t=>t.id===node.dataset.id),node.dataset.date)
 const t=current
 if([...navItems,...extraItems].some(v=>v[0]===a)){if(a==='habits'){selected=today;filter=''};section=a;return render()}
@@ -406,9 +413,10 @@ ask(s?'Остановить повторы?':repeated(t)?'Пропустить �
 case 'undo':{const restore=lastData;toast.hidden=true;filter='';save(()=>db=JSON.parse(restore));break}
 case 'profile':settings();break
 default:extended(a,b);break
-case 'export':{const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));link.download='ritm-'+today+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),3000);modal.close();break}
-case 'restoreBackup':{try{const old=JSON.parse(localStorage.getItem(key+'-before-import'));if(!old||!validate(old))throw Error();ask('Вернуть предыдущий план?','Текущий план будет заменён.','Вернуть',()=>save(()=>{db=old;filter=''},'План восстановлен'))}catch{notice('Нет доступной копии до импорта')}break}
-case 'import':$('#upload').click();break
+case 'export':{if(authBlocked||cacheBlocked)return notice('Открой проверенный план перед экспортом.');const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));link.download='ritm-'+today+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),3000);modal.close();break}
+case 'restoreBackup':{if(authBlocked||cacheBlocked)return;try{const old=JSON.parse(localStorage.getItem(key+'-before-import'));if(!old||!validate(old))throw Error();ask('Вернуть предыдущий план?','Текущий план будет заменён.','Вернуть',()=>save(()=>{db=old;filter=''},'План восстановлен'))}catch{notice('Нет доступной копии до импорта')}break}
+case 'import':if(!authBlocked&&!cacheBlocked)$('#upload').click();break
+case 'exportSyncBackup':if(!authBlocked&&!cacheBlocked)exportSyncBackup();break
 }
 })
 function enhance(d){
@@ -493,7 +501,7 @@ const d=t.on||t.date,dt=(d,n)=>new Date(Date.parse(d+'T00:00:00+04:00')+60000*n)
 const range=t.time?dt(d,minutes(t.time))+'/'+dt(d,t.end?minutes(t.end):minutes(t.time)+30):[d,add(d,1)].join('/').replace(/-/g,'')
 return 'https://calendar.google.com/calendar/render?'+new URLSearchParams({action:'TEMPLATE',text:t.title,dates:range,ctz:'Asia/Baku',details:t.project})}
 function settings(){
-popup('Настройки','<div class="stack"><h3>Данные и синхронизация</h3><p class="muted" id="status">'+esc(syncState)+'</p><form id="connect"><label>Электронная почта<input type="email" name="email" autocomplete="username" required></label><label>Пароль<input type="password" name="password" autocomplete="current-password" required></label><button class="btn">Подключить</button></form><div class="two">'+btn('sync','Обновить','btn small')+btn('logout','Отключить','btn small')+'</div><p class="muted">Вход в существующий аккаунт. Для переноса гостевого плана сначала скачай копию, затем импортируй после входа.</p><div class="two">'+btn('export','Скачать копию','btn small')+btn('restoreBackup','Вернуть план до импорта','btn small')+btn('import','Загрузить копию','btn small')+'</div><h3>Напоминания</h3><label>До начала события<select id="lead">'+options([[-1,'Отключены'],[0,'В момент начала'],[5,'5 минут'],[10,'10 минут'],[20,'20 минут'],[30,'30 минут']],lead)+'</select></label><p class="muted" id="alarmInfo">Пока планировщик открыт. Для фоновых напоминаний добавь дело в Google Календарь через меню задачи.</p><h3>Установка</h3>'+btn('install','Установить «Ритм»','btn')+'<p class="muted" id="installInfo">С адреса HTTPS на iPhone открой меню «Поделиться» и выбери «На экран Домой». На Mac в Safari выбери «Файл», затем «Добавить в Dock». Файл HTML запускается как обычная страница.</p></div>')
+popup('Настройки · 4.4','<div class="stack"><h3>Данные и синхронизация</h3><p class="muted" id="status">'+esc(syncState)+'</p><form id="connect"><label>Электронная почта<input type="email" name="email" autocomplete="username" required></label><label>Пароль<input type="password" name="password" autocomplete="current-password" required></label><button class="btn">Подключить</button></form><div class="two">'+btn('sync','Обновить','btn small')+btn('logout','Выйти на этом устройстве','btn small')+'</div><p class="muted">Вход в существующий аккаунт. Сеанс сохраняется в этом браузере на доверенном устройстве; пароль не сохраняется приложением. «Выйти» завершает сеанс этого браузера. Гостевой и облачный планы раздельны. Для переноса гостевого плана сначала скачай копию, затем импортируй после входа.</p><div class="two">'+btn('export','Скачать копию','btn small')+btn('restoreBackup','Вернуть план до импорта','btn small')+btn('import','Загрузить копию','btn small')+btn('exportSyncBackup','Копия до синхронизации','btn small')+'</div><h3>Напоминания</h3><label>До начала события<select id="lead">'+options([[-1,'Отключены'],[0,'В момент начала'],[5,'5 минут'],[10,'10 минут'],[20,'20 минут'],[30,'30 минут']],lead)+'</select></label><p class="muted" id="alarmInfo">Пока планировщик открыт. Для фоновых напоминаний добавь дело в Google Календарь через меню задачи.</p><h3>Установка</h3>'+btn('install','Установить «Ритм»','btn')+'<p class="muted" id="installInfo">С адреса HTTPS на iPhone открой меню «Поделиться» и выбери «На экран Домой». На Mac в Safari выбери «Файл», затем «Добавить в Dock». Файл HTML запускается как обычная страница.</p></div>')
 $('#connect').onsubmit=async e=>{e.preventDefault();const f=e.target;const email=f.elements.email.value,password=f.elements.password.value;f.reset();await login(email,password)}
 $('#lead').onchange=async e=>{lead=Number(e.target.value);try{localStorage.setItem('lead',lead)}catch{}
 const el=$('#alarmInfo');if(lead<0)return el.textContent='Отключены.'
@@ -510,34 +518,193 @@ if(window.Notification?.permission==='granted'){try{new Notification('Ритм',
 }}
 function statusText(s){syncState=s;if($('#status'))$('#status').textContent=s;if($('#syncLabel'))$('#syncLabel').textContent=s}
 const endpoint='https://wcktcdlhvykhogdrxfsi.supabase.co', publicKey='sb_publishable_Ydc-rIYymzGTkldFNd8wlw_cBrDHDo3';
-let session=null, conflict=false, authBusy=false;
+// 4.4: separate, atomic local plan envelopes; 4.3 keys are retained for recovery.
+const SESSION_KEY='ritm-v44-session', GUEST='ritm-v3-guest';
+let session=null, conflict=false, authBusy=false, authBlocked=false, cacheBlocked=false;
+let cacheRaw=null, legacyRaw=null, legacyDirty=null, cacheExists=false, allowCreate=false;
+const accountKey=id=>'ritm-v3-user-'+id;
+const diskKey=()=>key+'-v44';
+const cloudAllowed=()=>location.protocol==='https:'&&location.hostname==='hasanaghaea-coder.github.io'&&location.pathname.startsWith('/ritm/');
+function stable(v){if(v===null||typeof v!=='object')return JSON.stringify(v);if(Array.isArray(v))return '['+v.map(stable).join(',')+']';return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable(v[k])).join(',')+'}'}
+const same=(a,b)=>stable(a)===stable(b);
+const cloneJSON=x=>JSON.parse(JSON.stringify(x));
+function validPlan(p){try{return !!p&&!!validate(p)}catch{return false}}
+const validRev=n=>Number.isSafeInteger(n)&&n>=0;
+const validOwner=id=>typeof id==='string'&&/^[a-zA-Z0-9-]{1,128}$/.test(id);
+function readContext(nextKey){
+ const raw=localStorage.getItem(nextKey+'-v44'), old=localStorage.getItem(nextKey), flag=localStorage.getItem(nextKey+'-dirty');
+ let plan=seed(), rev=-1, changed=false, create=false;
+ if(raw!==null){const e=JSON.parse(raw);if(e?.format!==1||!validPlan(e.plan)||!(e.revision===-1||validRev(e.revision))||typeof e.dirty!=='boolean'||typeof e.allowCreate!=='boolean'||(e.revision>=0&&e.allowCreate))throw Error('Повреждена локальная копия 4.4');plan=e.plan;rev=e.revision;changed=e.dirty;create=e.allowCreate}
+ else if(old!==null){plan=JSON.parse(old);if(!validPlan(plan))throw Error('Повреждена локальная копия 4.3');changed=flag==='1'}
+ else if(flag!==null)throw Error('Локальные изменения не найдены; автоматическая запись остановлена');
+ key=nextKey;cacheRaw=raw;legacyRaw=old;legacyDirty=flag;cacheExists=raw!==null||old!==null;
+ db=enhance(plan);revision=rev;dirty=changed;allowCreate=create;cacheBlocked=false;storageOK=true;
+ conflict=false;filter='';lastData=null;ritualUndo=null;
+}
+function checkDisk(){
+ if(cacheBlocked||localStorage.getItem(diskKey())!==cacheRaw||localStorage.getItem(key)!==legacyRaw||localStorage.getItem(key+'-dirty')!==legacyDirty){
+  cacheBlocked=true;throw Error('Локальная копия изменилась в другой вкладке. Обнови страницу.')
+ }
+}
+function writePlan(next, rev=revision, changed=true, create=allowCreate){
+ checkDisk();if(!validPlan(next))throw Error('Некорректный план; сохранение отменено');
+ const raw=JSON.stringify({format:1,plan:next,revision:rev,dirty:changed,allowCreate:create});
+ localStorage.setItem(diskKey(),raw);
+ cacheRaw=raw;cacheExists=true;db=next;revision=rev;dirty=changed;allowCreate=create;storageOK=true;
+}
+function backupPlan(plan){
+ // One previous sync version, separate from the existing import backup.
+ checkDisk();localStorage.setItem(key+'-before-sync',JSON.stringify(plan));
+}
+function exportSyncBackup(){
+ try{checkDisk();const p=JSON.parse(localStorage.getItem(key+'-before-sync'));if(!validPlan(p))throw Error();const l=document.createElement('a');l.href=URL.createObjectURL(new Blob([JSON.stringify(p)],{type:'application/json'}));l.download='ritm-before-sync-'+today+'.json';l.click();setTimeout(()=>URL.revokeObjectURL(l.href),3000);notice('Копия скачана')}
+ catch{notice('Нет доступной копии до синхронизации')}
+}
+function lockedView(){
+ $('#nav').innerHTML='';
+ app.innerHTML='<section class="card"><h1>Ритм 4.4</h1><p role="status" id="syncLabel">'+esc(syncState)+'</p><p>Сохранённые планы не удалены. До проверки аккаунта или хранилища изменения заблокированы.</p><div class="menu">'+btn('sync','Повторить проверку','btn primary')+btn('profile','Настройки и вход','btn')+(authBlocked?btn('logout','Выйти в отдельный гостевой план','btn'):'')+'</div></section>';
+}
+function readAuth(){
+ const raw=localStorage.getItem(SESSION_KEY);if(raw===null)return null;
+ const a=JSON.parse(raw);if(a?.format!==1||!validOwner(a.owner))throw Error('Некорректная сохранённая сессия');
+ if(a.access===null&&a.refresh===null)return a;
+ if(typeof a.access!=='string'||!a.access||typeof a.refresh!=='string'||!a.refresh||!Number.isFinite(a.expires))throw Error('Некорректная сохранённая сессия');
+ return a;
+}
+function storeAuth(a){localStorage.setItem(SESSION_KEY,JSON.stringify(a))}
+function sessionFrom(a,expected){
+ const id=a?.user?.id??expected;
+ if(!validOwner(id)||(expected&&id!==expected)||typeof a.access_token!=='string'||!a.access_token||typeof a.refresh_token!=='string'||!a.refresh_token)throw Error('Неполный или чужой сеанс');
+ const expires=Number(a.expires_at)||Math.floor(Date.now()/1000)+Number(a.expires_in);
+ if(!Number.isFinite(expires)||expires<=Date.now()/1000)throw Error('Некорректный срок сеанса');
+ return {format:1,owner:id,access:a.access_token,refresh:a.refresh_token,expires}
+}
+const authLock=fn=>navigator.locks?.request?navigator.locks.request('ritm-44-auth',fn):fn();
+function authStill(a){const current=readAuth();if(!current||current.owner!==a.owner||current.refresh!==a.refresh)throw Error('Сеанс изменился в другой вкладке. Повтори проверку.')}
+function attach(a){session=a;token=a.access;}
+function resetMemory(){session=null;token='';conflict=false;lastData=null;ritualUndo=null}
+function setLocked(msg){resetMemory();authBlocked=true;statusText(msg);render()}
+function expired(a){return a.expires<=Date.now()/1000+60}
+const rejected=e=>[400,401,403,422].includes(e?.status);
+async function renew(a){
+ const response=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:a.refresh});
+ const next=sessionFrom(response,a.owner);authStill(a);storeAuth(next);return next;
+}
+async function verifiedSession(a){
+ if(!a?.refresh)throw Error('Нужно войти в аккаунт');
+ if(expired(a))a=await renew(a);
+ let u;
+ try{u=await request('/auth/v1/user','GET',undefined,a.access)}
+ catch(e){if(![401,403].includes(e.status))throw e;a=await renew(a);u=await request('/auth/v1/user','GET',undefined,a.access)}
+ if(u?.id!==a.owner)throw Error('Аккаунт не совпадает с сохранённым сеансом');
+ authStill(a);return a;
+}
 async function request(path,method='GET',body,access='',prefer=''){
+ if(!cloudAllowed())throw Error('Облако доступно только на опубликованном адресе HTTPS');
  const headers={apikey:publicKey,'Content-Type':'application/json'};if(access)headers.Authorization='Bearer '+access;if(prefer)headers.Prefer=prefer;
- const r=await fetch(endpoint+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',signal:AbortSignal.timeout(12000)});
- const data=await r.json().catch(()=>null);if(!r.ok){const e=Error('Ошибка сервиса ('+r.status+')');e.status=r.status;throw e}return data;
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),12000);
+ try{const r=await fetch(endpoint+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),cache:'no-store',signal:controller.signal});
+ const data=await r.json().catch(()=>null);if(!r.ok){const e=Error('Ошибка сервиса ('+r.status+')');e.status=r.status;throw e}return data}
+ finally{clearTimeout(timeout)}
+}
+async function restoreSession(){
+ if(authBusy||busy)return;authBusy=true;
+ authBlocked=true;statusText('Восстановление сеанса…');render();
+ try{
+  const a=await authLock(async()=>{const saved=readAuth();if(!saved?.refresh)throw Error('Войди в существующий аккаунт');try{return await verifiedSession(saved)}catch(e){if(rejected(e)){const latest=readAuth();if(latest?.owner===saved.owner&&latest.refresh===saved.refresh)storeAuth({format:1,owner:saved.owner,access:null,refresh:null})}throw e}});
+  readContext(accountKey(a.owner));attach(a);authBlocked=false;modal.close();statusText('Проверка облачного плана…');render();await sync();
+ }catch(e){setLocked('Сеанс не восстановлен. '+(rejected(e)?'Войди снова.':'Повтори проверку или войди.')); }
+ finally{authBusy=false}
 }
 async function login(email,password){
- if(authBusy||busy||session)return statusText('Сначала выйди из текущего аккаунта.');authBusy=true;
- try{const a=await request('/auth/v1/token?grant_type=password','POST',{email,password});if(!a?.user?.id||!a.access_token)throw Error('Нет сессии');session=a;token=a.access_token;key='ritm-v3-user-'+a.user.id;db=enhance(load());revision=-1;dirty=!!localStorage.getItem(key+'-dirty');conflict=false;filter='';lastData=null;ritualUndo=null;render();await sync(true)}catch(e){statusText('Вход или подключение не удалось: '+e.message)}finally{authBusy=false}
+ if(authBusy||busy||session)return statusText('Сначала выйди из текущего аккаунта.');
+ if(!cloudAllowed())return statusText('Локальный просмотр: вход доступен по опубликованному HTTPS-адресу.');
+ authBusy=true;statusText('Вход…');
+ try{
+  const a=await authLock(async()=>{const before=localStorage.getItem(SESSION_KEY);const response=await request('/auth/v1/token?grant_type=password','POST',{email,password});const next=sessionFrom(response);if(localStorage.getItem(SESSION_KEY)!==before)throw Error('Сеанс изменился');storeAuth(next);return next});
+  authBlocked=true;readContext(accountKey(a.owner));attach(a);authBlocked=false;modal.close();statusText('Проверка облачного плана…');render();await sync();
+ }catch(e){resetMemory();statusText('Вход или подключение не удалось. Данные сохранены.');render()}
+ finally{authBusy=false}
 }
-async function refresh(){if(!session)throw Error('Войди в аккаунт');if(session.expires_at&&session.expires_at>Date.now()/1000+60)return;const a=await request('/auth/v1/token?grant_type=refresh_token','POST',{refresh_token:session.refresh_token});session={...a,user:a.user||session.user};token=a.access_token}
-function persist(){localStorage.setItem(key,JSON.stringify(db));if(dirty)localStorage.setItem(key+'-dirty','1');else localStorage.removeItem(key+'-dirty')}
-function accept(row){ritualUndo=null;localStorage.setItem(key+'-before-import',JSON.stringify(db));db=enhance(row.plan);revision=row.revision;dirty=false;conflict=false;filter='';lastData=null;persist();render();statusText('Синхронизировано')}
-function choose(row){conflict=true;statusText('Конфликт версий');popup('Два разных плана','<p>Изменения на другом устройстве. Скачай резервную копию перед выбором.</p><div class="menu">'+btn('export','Скачать местную копию')+'<button id="pull">Принять облачную версию</button><button id="push">Сохранить местную версию</button></div>');$('#pull').onclick=()=>{try{accept(row);modal.close()}catch{statusText('Не удалось сохранить резервную копию; замена отменена')}};$('#push').onclick=()=>{revision=row.revision;dirty=true;conflict=false;persist();modal.close();sync()}}
+async function refresh(){
+ if(!session)throw Error('Войди в аккаунт');const owner=session.owner;
+ const a=await authLock(async()=>{const current=readAuth();if(!current?.refresh||current.owner!==owner)throw Error('Сеанс изменился. Повтори вход.');
+ if(!expired(current))return current;try{return await renew(current)}catch(e){if(rejected(e)){const latest=readAuth();if(latest?.refresh===current.refresh)storeAuth({format:1,owner,access:null,refresh:null})}throw e}});
+ attach(a);
+}
+function accept(row){
+ const next=enhance(cloneJSON(row.plan));
+ if(cacheExists&&!same(db,next))backupPlan(db);
+ writePlan(next,row.revision,false,false);ritualUndo=null;conflict=false;filter='';lastData=null;render();statusText('Синхронизировано')
+}
+function choose(row){
+ conflict=true;statusText('Конфликт версий — ничего не отправлено');
+ if(modal.open) {statusText('Конфликт версий — открой «Обновить» в настройках');return}
+ popup('Два разных плана','<p>Местная и облачная копии различаются. Автоматическая запись остановлена. Скачай местную копию перед выбором. Перед заменой сохраняется предыдущая версия отдельно.</p><div class="menu">'+btn('export','Скачать местную копию')+'<button id="pull">Принять облачную версию</button><button id="push">Сохранить местную версию</button></div>');
+ $('#pull').onclick=()=>{try{accept(row);modal.close()}catch{statusText('Не удалось сохранить копии; замена отменена')}};
+ $('#push').onclick=()=>{try{backupPlan(row.plan);writePlan(db,row.revision,true,false);conflict=false;modal.close();sync()}catch{statusText('Не удалось сохранить копии; отправка отменена')}}
+}
+function checkAccount(){checkDisk();const a=readAuth();if(!session||!a?.refresh||a.owner!==session.owner||key!==accountKey(a.owner))throw Error('Сеанс изменился; запись остановлена')}
 async function sync(connect=false){
- if(busy||!session||conflict&&!connect)return;busy=true;
- try{await refresh();const id=session.user.id,path='/rest/v1/ritm_state?user_id=eq.'+encodeURIComponent(id);const rows=await request(path+'&select=plan,revision','GET',undefined,token);if(!Array.isArray(rows))throw Error('Некорректный ответ сервиса');
- const row=rows[0];
- if(row&&!validate(row.plan))throw Error('Некорректный облачный план');
- if(row&&(revision!==row.revision||connect)){if(dirty&&JSON.stringify(db)!==JSON.stringify(row.plan)){choose(row);return}accept(row);return}
- if(!row&&revision>=0)throw Error('Облачная копия отсутствует; автоматическая перезапись остановлена');
- if(!row||dirty){const snapshot=JSON.stringify(db);const body={plan:JSON.parse(snapshot),revision:row?row.revision+1:0,updated_at:new Date().toISOString()};let result;
- try{result=row?await request(path+'&revision=eq.'+row.revision,'PATCH',body,token,'return=representation'):await request('/rest/v1/ritm_state','POST',{...body,user_id:id},token,'return=representation')}catch(e){if(e.status===409){statusText('Конфликт: повтори обновление');return}throw e}
- if(!result?.length){statusText('Конфликт: повтори обновление');return}revision=result[0].revision;dirty=snapshot!==JSON.stringify(db);persist()}
- statusText(dirty?'Ожидает отправки':'Синхронизировано');
- }catch(e){statusText('Не синхронизировано: '+e.message)}finally{busy=false}
+ if(busy||!session||authBlocked||cacheBlocked||(conflict&&!connect))return;
+ if(connect)conflict=false;busy=true;
+ try{
+  checkAccount();await refresh();checkAccount();
+  const id=session.owner,path='/rest/v1/ritm_state?user_id=eq.'+encodeURIComponent(id);
+  const rows=await request(path+'&select=plan,revision','GET',undefined,token);
+  checkAccount();
+  if(!Array.isArray(rows)||rows.length>1)throw Error('Некорректный ответ сервиса');
+  const row=rows[0];if(row&&(!validPlan(row.plan)||!validRev(row.revision)))throw Error('Некорректный облачный план');
+  if(row){
+   if(revision>=0&&row.revision<revision)throw Error('Облачная версия старее местной; запись остановлена');
+   if(same(db,enhance(cloneJSON(row.plan)))){if(dirty||revision!==row.revision||allowCreate)writePlan(db,row.revision,false,false);conflict=false;statusText('Синхронизировано');return}
+   if(revision!==row.revision){if(cacheExists&&(dirty||(revision===-1&&!allowCreate))){choose(row);return}accept(row);return}
+   if(!dirty){choose(row);return}
+  }else{
+   if(revision>=0||(!allowCreate&&cacheExists))throw Error('Облачная копия отсутствует; автоматическая запись остановлена');
+   if(!cacheExists){writePlan(db,-1,false,true);statusText('Облако готово. Добавь первую задачу.');return}
+   if(!dirty){statusText('Облако готово. Добавь первую задачу.');return}
+  }
+  if(!dirty)return;
+  checkAccount();const snapshot=cloneJSON(db),nextRev=row?row.revision+1:0;
+  const body={plan:snapshot,revision:nextRev,updated_at:new Date().toISOString()};
+  const result=row?await request(path+'&revision=eq.'+row.revision,'PATCH',body,token,'return=representation'):await request('/rest/v1/ritm_state','POST',{...body,user_id:id},token,'return=representation');
+  checkAccount();
+  if(!Array.isArray(result)||result.length!==1||result[0].revision!==nextRev){statusText('Конфликт или неизвестный результат. Повтори обновление.');return}
+  writePlan(db,nextRev,!same(snapshot,db),false);
+  statusText(dirty?'Изменения сохранены на устройстве; ожидают отправки':'Синхронизировано');
+ }catch(e){
+  let invalidAuth=false;try{const a=readAuth();invalidAuth=!a?.refresh||a.owner!==session?.owner}catch{invalidAuth=true}
+  if(invalidAuth||[401,403].includes(e.status)){setLocked('Сеанс требует проверки. Местная копия сохранена.')}
+  else statusText('Не синхронизировано. '+(e.status?'Ошибка сервиса ('+e.status+')':e.message));
+ }finally{busy=false;if(cacheBlocked)render()}
 }
-async function logout(){if(busy||authBusy)return;authBusy=true;try{persist();if(session)await request('/auth/v1/logout','POST',{},token)}catch{}finally{session=null;token='';revision=-1;conflict=false;dirty=false;key='ritm-v3-guest';db=enhance(load());filter='';lastData=null;ritualUndo=null;render();statusText('Локально');authBusy=false}}
+async function logout(){
+ if(busy||authBusy)return statusText('Дождись завершения текущей операции.');
+ authBusy=true;let unconfirmed=false;
+ try{
+  await authLock(async()=>{let a=null;try{a=readAuth()}catch{}localStorage.removeItem(SESSION_KEY);resetMemory();if(a?.access&&cloudAllowed()){try{await request('/auth/v1/logout?scope=local','POST',{},a.access)}catch{unconfirmed=true}}});
+  authBlocked=false;readContext(GUEST);modal.close();statusText('Локально · гостевой план');render();if(unconfirmed)notice('Выход на устройстве выполнен; сервер не подтвердил отзыв сеанса.')
+ }catch{setLocked('Не удалось безопасно завершить сеанс. Повтори попытку.')}
+ finally{authBusy=false}
+}
+function storageChanged(e){
+ if(e.key===SESSION_KEY||e.key===null){
+  if(session){try{const a=readAuth();if(!a?.refresh||a.owner!==session.owner){modal.close();setLocked('Сеанс изменился в другой вкладке. Повтори вход.')}}catch{setLocked('Сеанс недоступен. Повтори вход.')}}
+  return
+ }
+ if([diskKey(),key,key+'-dirty'].includes(e.key)){
+  // Never overwrite a plan from another tab with an already-open editor or stale snapshot.
+  cacheBlocked=true;modal.close();toast.hidden=true;statusText('План изменился в другой вкладке. Обнови страницу.');render()
+ }
+}
+function boot(){
+ try{
+  db=seed();const a=readAuth();
+  if(a){authBlocked=true;statusText('Восстановление сеанса…');render();if(a.refresh&&cloudAllowed())restoreSession();else statusText('Войди в существующий аккаунт.')}
+  else{readContext(GUEST);statusText('Локально · гостевой план');render()}
+ }catch{authBlocked=true;storageOK=false;statusText('Не удалось прочитать сохранённые данные. Запись остановлена.');render()}
+}
 async function consult(){ $('#answer').textContent='Облачный ИИ отключён для сохранения бесплатного бюджета. Используй локальные команды.' }
 function extended(a,b){
 const [act,n]=a.split(':'),i=Number(n)
@@ -559,10 +726,10 @@ case 'first':command('что делать');break
 case 'slot':command('найди час '+($('#query').value.includes('завтра')?'завтра':''));break
 case 'voice':speech();break
 case 'ai':consult();break
-case 'sync':if(!token)statusText('Сначала войди.');else if(conflict){conflict=false;sync(true)}else sync(revision<0);break
+case 'sync':if(cacheBlocked){statusText('Обнови страницу для чтения новой локальной копии.');break}if(!token){if(authBlocked)restoreSession();else statusText('Сначала войди.')}else{if(conflict&&modal.open)modal.close();sync(true)}break
 case 'logout':logout();break
 case 'install':if(installEvent){installEvent.prompt();installEvent=null}else $('#installInfo').textContent='Автоустановка недоступна. Открой HTTPS-версию в Safari или Chrome и выбери добавление на главный экран в меню браузера.';break
 }}
 
-try { db=enhance(load());clock();render();setInterval(clock,30000) } catch(e) { app.textContent="Не удалось запустить планировщик. Данные не удалены. Ошибка: "+e.message; console.error(e) }
+try { boot();clock();setInterval(clock,30000) } catch(e) { app.textContent="Не удалось запустить планировщик. Данные не удалены. Ошибка: "+e.message; console.error(e) }
 </script></body></html>
